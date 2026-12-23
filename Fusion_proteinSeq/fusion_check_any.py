@@ -15,9 +15,12 @@ fusions.txt  -  the gene that comes FIRST in the fusion is written first:
   CDC27  chr17:45247283  RPS6KB1  chr17:58003796
   To choose the transcripts yourself, add their two names at the end of the line.
 
-RUN
-  python fusion_check_any.py
-  or name the files:  python fusion_check_any.py sample.bam sample.vcf hg19.fa genes.gtf fusions.txt
+RUN  (choose the kind of data in the BAM)
+  python fusion_check_any.py --rna      RNA sequencing: the breakpoints are the spliced join
+  python fusion_check_any.py --dna      DNA sequencing: the breakpoints are the break in the chromosome
+  python fusion_check_any.py            asks you to choose
+  The files can also be named:
+  python fusion_check_any.py --rna sample.bam sample.vcf hg19.fa genes.gtf fusions.txt
 
 RESULT, for each fusion:  GENE1-GENE2_1.txt  and  GENE1-GENE2_1.html (picture; open in a browser)
 Files are only read, never changed. Read names, sample names and genotypes are not
@@ -30,8 +33,11 @@ PAD = 5000             # also search this far outside each gene
 ARM = 12               # bases a read must show on each side of the join
 SNAP = 2               # a breakpoint this close to an exon edge is taken as the edge
 
+ARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
+FLAGS = [a.lower().lstrip("-") for a in sys.argv[1:] if a.startswith("-")]
+
 def finish():
-    if len(sys.argv) == 1 and sys.stdin and sys.stdin.isatty():
+    if not ARGS and sys.stdin and sys.stdin.isatty():
         try: input("\nPress Enter to close.")
         except EOFError: pass
 def stop(msg):
@@ -298,11 +304,26 @@ def finder(ref, j):
         return best[1] if best else None
     return find
 
+def data_kind():
+    """RNA, DNA or None (= decide from the reads)"""
+    bad = [f for f in FLAGS if f not in ("rna", "dna", "auto")]
+    if bad: stop("option --%s is not known. Use --rna, --dna or --auto." % bad[0])
+    if len(set(FLAGS)) > 1: stop("choose only one of --rna, --dna and --auto.")
+    if FLAGS: return None if FLAGS[0] == "auto" else FLAGS[0].upper()
+    if not (sys.stdin and sys.stdin.isatty()): return None
+    while True:
+        try: a = input("Is the BAM from RNA or DNA sequencing?  Type RNA or DNA, or press Enter to let the script decide: ").strip().upper()
+        except EOFError: return None
+        if a in ("RNA", "R"): return "RNA"
+        if a in ("DNA", "D"): return "DNA"
+        if a in ("", "AUTO"): return None
+        print("Please type RNA or DNA.")
+
 # ---------------- choose the files ----------------
 KINDS = (("BAM", (".bam",)), ("VCF", (".vcf", ".vcf.gz")), ("genome (.fa)", (".fa", ".fasta", ".fna")),
          ("gene (.gtf)", (".gtf", ".gtf.gz")), ("fusion list (fusions.txt)", (".txt",)))
 def files():
-    args = sys.argv[1:]
+    args = ARGS
     if not args and not glob.glob("*.bam"): os.chdir(os.path.dirname(os.path.abspath(__file__)))
     out = []
     for n, (what, ends) in enumerate(KINDS):
@@ -345,7 +366,7 @@ def choose(txs, gene, pos, want, first):
     return ok, None
 
 # ---------------- one fusion ----------------
-def check(num, fus, B, fa, txs, vcf):
+def check(num, fus, B, fa, txs, vcf, mode):
     g5, pos5, g3, pos3, want = fus; out = []
     def say(s=""): print(s); out.append(s)
     title = "%s-%s" % (g5, g3); base = re.sub(r"[^\w.-]", "_", title) + "_%d" % num
@@ -428,13 +449,19 @@ def check(num, fus, B, fa, txs, vcf):
                 else: pairs[("right" if r.flag & 16 else "left", "right" if r.flag & 32 else "left")].add(r.name)
     rna = nread and nsplice / float(nread) > 0.03
     J = join["rna"]; D = join["dna"]
-    say("Kind of data      : " + ("looks like RNA (%.0f%% of reads are spliced)" % (100.0*nsplice/nread) if rna else "looks like DNA (almost no spliced reads)" if nread else "no reads found in these genes"))
+    seen_as = "RNA (%.0f%% of reads are spliced)" % (100.0*nsplice/nread) if rna else "DNA (almost no spliced reads)" if nread else "unknown (no reads found in these genes)"
+    is_rna = mode == "RNA" if mode else bool(rna)
+    say("Kind of data      : %s; the reads look like %s" % (mode + " (chosen)" if mode else "decided from the reads", seen_as))
+    if mode and nread >= 200 and (mode == "RNA") != bool(rna): say("   WARNING: the reads do not look like %s. Check that the right kind of data was chosen." % mode)
+    if is_rna and "intron" in (k5[1], k3[1]): say("   note: a breakpoint lies inside an intron. In RNA, a join normally lies at exon edges")
+    if not is_rna and k5[1] == k3[1] == "edge": say("   note: both breakpoints are exactly at exon edges. This is typical of RNA; in DNA the true break is usually in an intron")
     say("Reads covering the breakpoints : %s %d, %s %d" % (g5, depth[0], g3, depth[1]))
     if min(depth) < 10: say("   note: few reads cover a breakpoint, so finding nothing proves little here")
     say("   (mapping quality %d or better, no duplicates; each fragment counted once)" % MIN_MAPQ)
     say(); say("1. READS THAT SHOW THE EXACT JOIN"); say("-" * 60)
-    say("%s exon %d | %s exon %d : %d fragments" % (g5, M.i5+1, g3, M.i3+1, len(J)))
-    if len(look) > 1: say("DNA join at the exact positions given : %d fragments" % len(D))
+    lines = ["%s exon %d | %s exon %d (exons joined) : %d fragments" % (g5, M.i5+1, g3, M.i3+1, len(J))]
+    if len(look) > 1: lines.insert(0 if not is_rna else 1, "Break at the exact positions given : %d fragments" % len(D))
+    for l in lines: say(l)
     say("(%d more with poor mapping, not counted)" % len(joinlow - set(J) - set(D)))
     def direction(a, b):
         flip = {"left": "right", "right": "left"}
@@ -479,8 +506,9 @@ def check(num, fus, B, fa, txs, vcf):
     say("Joined RNA: %d bases, join after base %d" % (len(M.rna), M.j))
     if M.frame is not None: say("Reading frame of %s: %s" % (g3, "KEPT (in frame)" if M.frame else "LOST (out of frame)"))
     if M.note: say(M.note)
-    pred, stopped = M.translate(); p = pred; src = "PREDICTED from the genome and gene files, not proof"
-    if M.atg is not None and len(J) >= 2:
+    pred, stopped = M.translate(); p = pred
+    src = "PREDICTED from the genome and gene files, not proof" if is_rna else "PREDICTED, assuming normal splicing of whole exons. DNA reads cannot prove this"
+    if M.atg is not None and len(J) >= 2 and (is_rna or k5[1] == k3[1] == "inside"):
         full = list(M.rna); seen = collections.defaultdict(collections.Counter)
         for s, j in J.values():
             for i, x in enumerate(s): seen[M.j + i - j][x] += 1
@@ -510,20 +538,43 @@ def check(num, fus, B, fa, txs, vcf):
                     if m.ok: c["in frame" if m.frame else "out of frame" if m.frame is False else "other"] += 1
         if c: say("All transcript pairs that fit: " + ", ".join("%d %s" % (n, x) for x, n in c.most_common()))
 
+    # the same prediction for every other well supported join found in part 2
+    other = []
+    for ((p, s), (q, u)), names in top:
+        if (s, u) != (want5, want3) or len(names) < 2 or len(other) >= 8: continue
+        if abs(p - pos5[1]) <= SNAP and abs(q - pos3[1]) <= SNAP: continue
+        a, b = keep(t5, p, True), keep(t3, q, False)
+        if not (a and b and a[0] and b[0]): continue
+        m = Model(t5, a, t3, b, fa)
+        if m.ok: other.append((len(names), p, q, m))
+    if other:
+        say(); say("6. PROTEIN FROM THE OTHER JOINS FOUND IN PART 2" if is_rna else "6. PROTEIN FROM THE BREAKS FOUND IN PART 2"); say("-" * 60)
+        for n, p, q, m in other:
+            x, end = m.translate(); same = m.i5 == M.i5 and m.i3 == M.i3 and m.rna == M.rna
+            say("%d fragments, chr%s:%d | chr%s:%d" % (n, G5[0], p, G3[0], q))
+            say("  %s exon %d | %s exon %d: %s" % (g5, m.i5+1, g3, m.i3+1, "in frame" if m.frame else "out of frame" if m.frame is False else m.note or "no frame"))
+            if same: say("  Same joined exons and same protein as in part 5."); continue
+            if not x: continue
+            cut = (m.j - m.atg) // 3; x = x[:cut] + "|" + x[cut:] if 0 < cut < len(x) else x
+            say("  >%s_exon%d-%s_exon%d %d aa%s" % (g5, m.i5+1, g3, m.i3+1, len(x.replace("|", "")), "" if end else ", no stop codon found"))
+            for i in range(0, len(x), 60): say("  " + x[i:i+60])
+
     say(); say("SUMMARY"); say("-" * 60)
-    n = max(len(J), len(D))
+    n = len(J) if is_rna else len(D) if len(look) > 1 else len(J)
     if n >= 3: say("The exact join is supported by %d fragments." % n)
     elif n: say("The exact join is supported by only %d fragment(s), which is weak evidence." % n)
     else: say("No read shows the exact join.")
-    if not rna and top and not n: say("See part 2: in DNA data the listed positions are the likely true breakpoints.")
+    if not is_rna and top and not n: say("See part 2: in DNA data the listed positions are the likely true breakpoints.")
+    if is_rna and other: say("Other joins between the two genes were found. See part 6.")
+    if is_rna and n < 3: say("Some RNA aligners save fusion reads in a separate file (for STAR, often named Chimeric.out), so check that too.")
     if not n and not alls and not allp:
         say("No split reads or read pairs link the two genes in this BAM.")
         say("Some aligners do not record split reads, so also look at both positions in IGV.")
-    say("This is a research check, not a validated clinical test. Confirm by RT-PCR or RNA sequencing.")
+    say("This is a research check, not a validated clinical test. Confirm by " + ("RT-PCR and Sanger sequencing." if is_rna else "RT-PCR or RNA sequencing."))
     with open(base + ".txt", "w", encoding="utf-8") as fh: fh.write("\n".join(out) + "\n")
 
     # ---------------- picture ----------------
-    if J or not D: kind, ref, j, show = "rna", M.rna, M.j, J
+    if (J and (is_rna or not D)) or not D: kind, ref, j, show = "rna", M.rna, M.j, J
     else: kind, ref, j, show = "dna", look[1][2], look[1][3], D
     W = 45; ref = " " * max(0, W - j) + ref[max(0, j-W):j+W]; ref += " " * (2*W - len(ref))
     rows = sorted(show.values(), key=lambda t: (-min(t[1], len(t[0]) - t[1]), t[1]))[:60]
@@ -567,13 +618,13 @@ body{font:15px Arial,sans-serif;margin:24px;color:#222;background:#fff}h1{font-s
 
 def main():
     if any(a in ("-h", "--help") for a in sys.argv[1:]): print(__doc__); return
-    bam, vcf, fasta, gtf, lst = files()
+    bam, vcf, fasta, gtf, lst = files(); mode = data_kind()
     bai = next((x for x in (bam + ".bai", bam[:-4] + ".bai") if os.path.exists(x)), None)
     if not bai: stop("no BAI file found next to the BAM (expected %s.bai)." % bam)
     todo = fusion_lines(lst); fa = Fasta(fasta); B = Bam(bam, bai)
     print("Reading the gene file (about a minute)...")
     txs = read_gtf(gtf, {g for f in todo for g in (f[0], f[2])})
-    for n, f in enumerate(todo, 1): check(n, f, B, fa, txs, vcf)
+    for n, f in enumerate(todo, 1): check(n, f, B, fa, txs, vcf, mode)
     print("\nDone. Results are in %s" % os.getcwd()); finish()
 
 if __name__ == "__main__": main()
